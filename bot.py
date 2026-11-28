@@ -1,291 +1,449 @@
-import logging
+
 import os
 import sqlite3
-from datetime import datetime, timezone
+import logging
 from decimal import Decimal, InvalidOperation
 
-from dotenv import load_dotenv
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    ContextTypes,
+)
 
-load_dotenv()
+# ---------------- CONFIGURATION ----------------
+
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
-DB_PATH = os.getenv("DATABASE_PATH", "./rewards.sqlite3")
-CURRENCY = os.getenv("CURRENCY", "GBP")
-WELCOME_PROMO = int(os.getenv("WELCOME_PROMO_PENCE", "5000"))
-MIN_WITHDRAWAL = int(os.getenv("MIN_WITHDRAWAL_PENCE", "1000000"))
-ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
+ADMIN_IDS = {
+    int(item.strip())
+    for item in os.getenv("ADMIN_IDS", "").split(",")
+    if item.strip().isdigit()
+}
+DB_FILE = os.getenv("DB_FILE", "rewards.db")
 
-logging.basicConfig(level=logging.INFO)
-log = logging.getLogger(__name__)
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(message)s",
+    level=logging.INFO,
+)
+logger = logging.getLogger(__name__)
 
+# ---------------- DATABASE ----------------
 
-def money(pence: int) -> str:
-    return f"£{pence / 100:,.2f}"
+def connect_db():
+    return sqlite3.connect(DB_FILE)
 
-
-def db():
-    con = sqlite3.connect(DB_PATH)
-    con.row_factory = sqlite3.Row
-    return con
-
-
-def init_db():
-    with db() as con:
-        con.executescript("""
-        CREATE TABLE IF NOT EXISTS members (
-            user_id INTEGER PRIMARY KEY,
-            username TEXT,
-            first_name TEXT,
-            promo_pence INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS ledger (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            amount_pence INTEGER NOT NULL,
-            bucket TEXT NOT NULL CHECK(bucket IN ('earned','promo')),
-            reason TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS withdrawals (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            amount_pence INTEGER NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            admin_note TEXT,
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        );
+def setup_database():
+    with connect_db() as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                name TEXT,
+                balance TEXT NOT NULL DEFAULT '0.00'
+            )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS withdrawals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                amount TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
 
-def earned_balance(user_id: int) -> int:
-    with db() as con:
-        row = con.execute(
-            "SELECT COALESCE(SUM(amount_pence),0) AS total FROM ledger WHERE user_id=? AND bucket='earned'",
-            (user_id,),
+def register_user(user):
+    with connect_db() as db:
+        db.execute("""
+            INSERT INTO users (user_id, username, name)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = excluded.username,
+                name = excluded.name
+        """, (user.id, user.username, user.first_name))
+
+def get_balance(user_id):
+    with connect_db() as db:
+        result = db.execute(
+            "SELECT balance FROM users WHERE user_id = ?",
+            (user_id,)
         ).fetchone()
-        paid = con.execute(
-            "SELECT COALESCE(SUM(amount_pence),0) AS total FROM withdrawals WHERE user_id=? AND status='paid'",
-            (user_id,),
-        ).fetchone()
-        pending = con.execute(
-            "SELECT COALESCE(SUM(amount_pence),0) AS total FROM withdrawals WHERE user_id=? AND status='pending'",
-            (user_id,),
-        ).fetchone()
-    return int(row["total"]) - int(paid["total"]) - int(pending["total"])
 
+    return Decimal(result[0]) if result else Decimal("0.00")
 
-def is_admin(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id in ADMIN_IDS)
+def change_balance(user_id, amount):
+    with connect_db() as db:
+        db.execute(
+            "UPDATE users SET balance = ? WHERE user_id = ?",
+            (str(amount), user_id)
+        )
 
+# ---------------- MAIN MENU ----------------
+
+def main_keyboard():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("💰 My Balance", callback_data="balance")],
+        [InlineKeyboardButton("🎁 Rewards", callback_data="rewards")],
+        [InlineKeyboardButton("💳 Request Withdrawal", callback_data="withdraw")],
+        [InlineKeyboardButton("📋 My Account", callback_data="account")],
+        [InlineKeyboardButton("ℹ️ Help", callback_data="help")],
+    ])
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    u = update.effective_user
-    now = datetime.now(timezone.utc).isoformat()
-    with db() as con:
-        existing = con.execute("SELECT user_id FROM members WHERE user_id=?", (u.id,)).fetchone()
-        if not existing:
-            con.execute(
-                "INSERT INTO members(user_id,username,first_name,promo_pence,created_at) VALUES(?,?,?,?,?)",
-                (u.id, u.username or "", u.first_name or "", WELCOME_PROMO, now),
-            )
-            con.execute(
-                "INSERT INTO ledger(user_id,amount_pence,bucket,reason,created_at) VALUES(?,?,?,?,?)",
-                (u.id, WELCOME_PROMO, "promo", "Welcome promotional credit (non-withdrawable)", now),
-            )
+    user = update.effective_user
+    register_user(user)
+
     await update.message.reply_text(
-        "Welcome to the Rewards Platform.\\n\\n"
-        f"Your welcome promotional credit is {money(WELCOME_PROMO)}. "
-        "It is promotional, non-withdrawable and separate from earned rewards.\\n\\n"
-        "Complete eligible activities to earn withdrawable rewards. No payment is required to unlock withdrawals.\\n"
-        "Use /balance to view your account or /help for commands."
+        f"Welcome to RewardsHubUK, {user.first_name}!\n\n"
+        "Your rewards account is ready.\n\n"
+        "Choose an option below to get started.",
+        reply_markup=main_keyboard()
     )
 
+# ---------------- MENU BUTTONS ----------------
 
-async def balance(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    with db() as con:
-        promo = con.execute(
-            "SELECT COALESCE(SUM(amount_pence),0) AS total FROM ledger WHERE user_id=? AND bucket='promo'",
-            (uid,),
-        ).fetchone()["total"]
-        pending = con.execute(
-            "SELECT COALESCE(SUM(amount_pence),0) AS total FROM withdrawals WHERE user_id=? AND status='pending'",
-            (uid,),
-        ).fetchone()["total"]
-    earned = earned_balance(uid)
-    await update.message.reply_text(
-        f"Account balance\\n"
-        f"Withdrawable earned rewards: {money(earned)}\\n"
-        f"Pending withdrawal requests: {money(int(pending))}\\n"
-        f"Promotional credit (not withdrawable): {money(int(promo))}\\n"
-        f"Minimum withdrawal: {money(MIN_WITHDRAWAL)}"
+async def button_handler(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    query = update.callback_query
+    await query.answer()
+
+    user_id = query.from_user.id
+    register_user(query.from_user)
+
+    if query.data == "balance":
+        balance = get_balance(user_id)
+        message = (
+            f"💰 Your available rewards balance: £{balance:.2f}\n\n"
+            "Only verified rewards are included."
+        )
+
+    elif query.data == "rewards":
+        message = (
+            "🎁 REWARDS\n\n"
+            "Rewards are credited when they have been "
+            "verified and approved by an administrator."
+        )
+
+    elif query.data == "withdraw":
+        balance = get_balance(user_id)
+        message = (
+            f"💳 WITHDRAWALS\n\n"
+            f"Available balance: £{balance:.2f}\n\n"
+            "Use /withdraw AMOUNT to request a withdrawal.\n\n"
+            "There are no upfront withdrawal release fees. "
+            "Requests are subject to verification."
+        )
+
+    elif query.data == "account":
+        message = (
+            f"📋 ACCOUNT\n\n"
+            f"Name: {query.from_user.first_name}\n"
+            f"Telegram ID: {user_id}\n"
+            f"Balance: £{get_balance(user_id):.2f}"
+        )
+
+    else:
+        message = (
+            "ℹ️ HELP\n\n"
+            "Use the dashboard to view your balance and rewards.\n"
+            "Use /withdraw AMOUNT to request a withdrawal.\n"
+            "Contact support for account assistance."
+        )
+
+    await query.message.reply_text(
+        message,
+        reply_markup=main_keyboard()
     )
 
+# ---------------- WITHDRAWALS ----------------
 
-async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    available = earned_balance(uid)
-    if available < MIN_WITHDRAWAL:
+async def withdraw(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user_id = update.effective_user.id
+    register_user(update.effective_user)
+
+    if len(context.args) != 1:
         await update.message.reply_text(
-            f"You need at least {money(MIN_WITHDRAWAL)} in verified, withdrawable rewards. "
-            f"Your currently available earned balance is {money(available)}. "
-            "Promotional credit does not count toward the threshold. No upfront payment is required."
+            "Usage: /withdraw 10.00"
         )
         return
-    now = datetime.now(timezone.utc).isoformat()
-    with db() as con:
-        cur = con.execute(
-            "INSERT INTO withdrawals(user_id,amount_pence,status,created_at,updated_at) VALUES(?,?,?,?,?)",
-            (uid, available, "pending", now, now),
+
+    try:
+        amount = Decimal(context.args[0]).quantize(Decimal("0.01"))
+    except InvalidOperation:
+        await update.message.reply_text("Please enter a valid amount.")
+        return
+
+    if not amount.is_finite() or amount <= 0:
+        await update.message.reply_text(
+            "Withdrawal amount must be greater than zero."
         )
-        request_id = cur.lastrowid
+        return
+
+    with connect_db() as db:
+        row = db.execute(
+            "SELECT balance FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+
+        balance = Decimal(row[0])
+
+        if amount > balance:
+            await update.message.reply_text(
+                "You do not have enough available rewards."
+            )
+            return
+
+        # Reserve the amount while the request is pending.
+        new_balance = balance - amount
+
+        db.execute(
+            "UPDATE users SET balance = ? WHERE user_id = ?",
+            (str(new_balance), user_id)
+        )
+
+        db.execute(
+            "INSERT INTO withdrawals (user_id, amount) VALUES (?, ?)",
+            (user_id, str(amount))
+        )
+
     await update.message.reply_text(
-        f"Withdrawal request #{request_id} submitted for {money(available)}. "
-        "It is pending manual review. No release fee or advance payment is required."
+        f"Your withdrawal request for £{amount:.2f} "
+        "has been submitted for review.\n\n"
+        "No upfront fee has been charged."
     )
+
     for admin_id in ADMIN_IDS:
         try:
             await context.bot.send_message(
                 admin_id,
-                f"New withdrawal request #{request_id}\\nUser: {uid}\\nAmount: {money(available)}"
+                f"New withdrawal request\n"
+                f"User: {user_id}\n"
+                f"Amount: £{amount:.2f}\n\n"
+                f"Review with /pending"
             )
         except Exception:
-            log.exception("Could not notify admin %s", admin_id)
+            logger.exception("Could not notify admin %s", admin_id)
 
+# ---------------- ADMIN COMMANDS ----------------
 
-async def credit(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
+def is_admin(user_id):
+    return user_id in ADMIN_IDS
+
+async def credit(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("Access denied.")
         return
-    if len(context.args) < 3:
-        await update.message.reply_text("Usage: /credit <telegram_user_id> <amount_gbp> <reason>")
+
+    if len(context.args) != 2:
+        await update.message.reply_text(
+            "Usage: /credit USER_ID AMOUNT"
+        )
         return
+
     try:
-        uid = int(context.args[0])
-        amount = int((Decimal(context.args[1]) * 100).quantize(Decimal("1")))
+        user_id = int(context.args[0])
+        amount = Decimal(context.args[1]).quantize(Decimal("0.01"))
     except (ValueError, InvalidOperation):
         await update.message.reply_text("Invalid user ID or amount.")
         return
-    reason = " ".join(context.args[2:]).strip()
-    if amount <= 0 or not reason:
-        await update.message.reply_text("Amount must be positive and a reason is required.")
+
+    if not amount.is_finite() or amount <= 0:
+        await update.message.reply_text("Amount must be positive.")
         return
-    now = datetime.now(timezone.utc).isoformat()
-    with db() as con:
-        member = con.execute("SELECT user_id FROM members WHERE user_id=?", (uid,)).fetchone()
-        if not member:
-            await update.message.reply_text("That user has not registered with /start.")
+
+    with connect_db() as db:
+        row = db.execute(
+            "SELECT balance FROM users WHERE user_id = ?",
+            (user_id,)
+        ).fetchone()
+
+        if not row:
+            await update.message.reply_text("User not found.")
             return
-        con.execute(
-            "INSERT INTO ledger(user_id,amount_pence,bucket,reason,created_at) VALUES(?,?,?,?,?)",
-            (uid, amount, "earned", reason, now),
+
+        new_balance = Decimal(row[0]) + amount
+
+        db.execute(
+            "UPDATE users SET balance = ? WHERE user_id = ?",
+            (str(new_balance), user_id)
         )
-    await update.message.reply_text(f"Credited {money(amount)} to user {uid} as verified earned rewards.")
 
-
-async def withdrawals(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
-    with db() as con:
-        rows = con.execute(
-            "SELECT id,user_id,amount_pence,created_at FROM withdrawals WHERE status='pending' ORDER BY id"
-        ).fetchall()
-    if not rows:
-        await update.message.reply_text("No pending withdrawal requests.")
-        return
-    lines = [f"#{r['id']} | user {r['user_id']} | {money(r['amount_pence'])} | {r['created_at']}" for r in rows]
-    await update.message.reply_text("\\n".join(lines))
-
-
-async def paid(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
-    if len(context.args) < 2:
-        await update.message.reply_text("Usage: /paid <request_id> <payment_reference>")
-        return
-    try:
-        req_id = int(context.args[0])
-    except ValueError:
-        await update.message.reply_text("Invalid request ID.")
-        return
-    ref = " ".join(context.args[1:])
-    now = datetime.now(timezone.utc).isoformat()
-    with db() as con:
-        cur = con.execute(
-            "UPDATE withdrawals SET status='paid',admin_note=?,updated_at=? WHERE id=? AND status='pending'",
-            (f"Paid reference: {ref}", now, req_id),
-        )
-        if cur.rowcount == 0:
-            await update.message.reply_text("Pending request not found.")
-            return
-        row = con.execute("SELECT user_id,amount_pence FROM withdrawals WHERE id=?", (req_id,)).fetchone()
-    await update.message.reply_text(f"Request #{req_id} marked paid.")
-    try:
-        await context.bot.send_message(row["user_id"], f"Your withdrawal #{req_id} for {money(row['amount_pence'])} has been marked as paid.")
-    except Exception:
-        log.exception("Could not notify member")
-
-
-async def reject(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update):
-        return
-    if len(context.args) < 2:
-        await update.message.reply_text("Usage: /reject <request_id> <reason>")
-        return
-    try:
-        req_id = int(context.args[0])
-    except ValueError:
-        await update.message.reply_text("Invalid request ID.")
-        return
-    reason = " ".join(context.args[1:])
-    now = datetime.now(timezone.utc).isoformat()
-    with db() as con:
-        cur = con.execute(
-            "UPDATE withdrawals SET status='rejected',admin_note=?,updated_at=? WHERE id=? AND status='pending'",
-            (reason, now, req_id),
-        )
-        if cur.rowcount == 0:
-            await update.message.reply_text("Pending request not found.")
-            return
-        row = con.execute("SELECT user_id FROM withdrawals WHERE id=?", (req_id,)).fetchone()
-    await update.message.reply_text(f"Request #{req_id} rejected.")
-    try:
-        await context.bot.send_message(row["user_id"], f"Your withdrawal #{req_id} was not approved. Reason: {reason}")
-    except Exception:
-        log.exception("Could not notify member")
-
-
-async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "/start - register\\n"
-        "/balance - view balances\\n"
-        "/withdraw - request withdrawal when eligible\\n"
-        "/help - show help\\n\\n"
-        "Promotional credit is non-withdrawable. Earned rewards must relate to genuine, verified activities. "
-        "No payment is required to unlock a withdrawal."
+        f"£{amount:.2f} credited to user {user_id}."
     )
 
+    try:
+        await context.bot.send_message(
+            user_id,
+            f"🎁 You have received £{amount:.2f} "
+            "in verified rewards."
+        )
+    except Exception:
+        logger.warning("Could not notify user %s", user_id)
+
+async def pending(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("Access denied.")
+        return
+
+    with connect_db() as db:
+        rows = db.execute("""
+            SELECT id, user_id, amount, created_at
+            FROM withdrawals
+            WHERE status = 'pending'
+            ORDER BY id
+        """).fetchall()
+
+    if not rows:
+        await update.message.reply_text("No pending withdrawals.")
+        return
+
+    message = "PENDING WITHDRAWALS\n\n"
+
+    for row in rows:
+        message += (
+            f"Request #{row[0]}\n"
+            f"User: {row[1]}\n"
+            f"Amount: £{row[2]}\n"
+            f"Date: {row[3]}\n\n"
+        )
+
+    message += (
+        "Approve: /approve REQUEST_ID\n"
+        "Reject: /reject REQUEST_ID"
+    )
+
+    await update.message.reply_text(message)
+
+async def approve(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("Access denied.")
+        return
+
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /approve REQUEST_ID")
+        return
+
+    request_id = int(context.args[0])
+
+    with connect_db() as db:
+        row = db.execute("""
+            SELECT user_id, amount FROM withdrawals
+            WHERE id = ? AND status = 'pending'
+        """, (request_id,)).fetchone()
+
+        if not row:
+            await update.message.reply_text("Request not found.")
+            return
+
+        db.execute(
+            "UPDATE withdrawals SET status = 'approved' WHERE id = ?",
+            (request_id,)
+        )
+
+    await update.message.reply_text(
+        f"Request #{request_id} marked approved. "
+        "Arrange and verify payment separately."
+    )
+
+    await context.bot.send_message(
+        row[0],
+        f"Your withdrawal request #{request_id} "
+        "has been approved for processing."
+    )
+
+async def reject(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("Access denied.")
+        return
+
+    if len(context.args) != 1 or not context.args[0].isdigit():
+        await update.message.reply_text("Usage: /reject REQUEST_ID")
+        return
+
+    request_id = int(context.args[0])
+
+    with connect_db() as db:
+        row = db.execute("""
+            SELECT user_id, amount FROM withdrawals
+            WHERE id = ? AND status = 'pending'
+        """, (request_id,)).fetchone()
+
+        if not row:
+            await update.message.reply_text("Request not found.")
+            return
+
+        user_id, amount = row
+        balance = Decimal(
+            db.execute(
+                "SELECT balance FROM users WHERE user_id = ?",
+                (user_id,)
+            ).fetchone()[0]
+        )
+
+        db.execute(
+            "UPDATE users SET balance = ? WHERE user_id = ?",
+            (str(balance + Decimal(amount)), user_id)
+        )
+
+        db.execute(
+            "UPDATE withdrawals SET status = 'rejected' WHERE id = ?",
+            (request_id,)
+        )
+
+    await update.message.reply_text(
+        f"Request #{request_id} rejected. Balance restored."
+    )
+
+    await context.bot.send_message(
+        user_id,
+        f"Your withdrawal request #{request_id} was rejected. "
+        "The reserved balance has been restored."
+    )
+
+# ---------------- START BOT ----------------
 
 def main():
-    if not TOKEN or TOKEN == "PASTE_YOUR_TELEGRAM_BOT_TOKEN_HERE":
-        raise SystemExit("Set BOT_TOKEN in .env before starting.")
+    if not TOKEN:
+        raise RuntimeError("BOT_TOKEN is missing from environment variables.")
+
     if not ADMIN_IDS:
-        raise SystemExit("Set at least one numeric Telegram ID in ADMIN_IDS in .env.")
-    init_db()
+        raise RuntimeError("ADMIN_IDS is missing from environment variables.")
+
+    setup_database()
+
     app = Application.builder().token(TOKEN).build()
+
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("balance", balance))
     app.add_handler(CommandHandler("withdraw", withdraw))
     app.add_handler(CommandHandler("credit", credit))
-    app.add_handler(CommandHandler("withdrawals", withdrawals))
-    app.add_handler(CommandHandler("paid", paid))
+    app.add_handler(CommandHandler("pending", pending))
+    app.add_handler(CommandHandler("approve", approve))
     app.add_handler(CommandHandler("reject", reject))
-    app.add_handler(CommandHandler("help", help_cmd))
-    log.info("Rewards bot starting")
-    app.run_polling()
+    app.add_handler(CallbackQueryHandler(button_handler))
 
+    logger.info("RewardsHubUKBot is starting.")
+
+    app.run_polling()
 
 if __name__ == "__main__":
     main()
