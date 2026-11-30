@@ -105,8 +105,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("This withdrawal confirmation has expired. Please start again with /withdraw AMOUNT.")
             return
         amount = Decimal(raw_amount)
-        fee = Decimal("5.00")
-        payout = amount - fee
         with connect_db() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT balance FROM users WHERE user_id=?", (user.id,)).fetchone()
@@ -114,19 +112,18 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.reply_text("Your available balance has changed. Please check your balance and try again.")
                 return
             db.execute("UPDATE users SET balance=? WHERE user_id=?", (str(Decimal(row[0])-amount), user.id))
-            cur = db.execute("INSERT INTO withdrawals(user_id,amount,fee) VALUES(?,?,?)", (user.id, str(amount), str(fee)))
+            cur = db.execute("INSERT INTO withdrawals(user_id,amount) VALUES(?,?)", (user.id, str(amount)))
             request_id = cur.lastrowid
         await query.message.reply_text(
             f"Withdrawal request #{request_id} submitted for review.\\n"
-            f"Gross amount: £{amount:.2f}\\nService fee deducted: £{fee:.2f}\\n"
-            f"Expected payout: £{payout:.2f}")
+            f"Amount requested: £{amount:.2f}\\n"
+            "No withdrawal fee is charged.")
         for admin_id in ADMIN_IDS:
             try:
                 await context.bot.send_message(
                     admin_id,
                     f"New withdrawal request #{request_id}\\nUser: {user.id}\\n"
-                    f"Gross amount: £{amount:.2f}\\nService fee: £{fee:.2f}\\n"
-                    f"Net payout: £{payout:.2f}\\nReview with /pending")
+                    f"Amount requested: £{amount:.2f}\\nReview with /pending")
             except Exception:
                 logger.exception("Admin notification failed")
         return
@@ -160,15 +157,13 @@ async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except (InvalidOperation, ValueError):
         await update.effective_message.reply_text("Please enter a valid amount.")
         return
-    fee = Decimal("5.00")
-    if not amount.is_finite() or amount <= fee:
-        await update.effective_message.reply_text("The withdrawal amount must be more than £5.00 so there is a positive payout after the service fee.")
+    if not amount.is_finite() or amount < Decimal("8.00"):
+        await update.effective_message.reply_text("The minimum withdrawal is £8.00.")
         return
     balance = get_balance(user.id)
     if amount > balance:
         await update.effective_message.reply_text("You do not have enough available rewards.")
         return
-    payout = amount - fee
     context.user_data["pending_withdrawal_amount"] = str(amount)
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("✅ Confirm withdrawal", callback_data="withdraw_confirm")],
@@ -177,9 +172,8 @@ async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         f"Please review your withdrawal before confirming.\\n\\n"
         f"Amount to be deducted from your balance: £{amount:.2f}\\n"
-        f"Service fee: £{fee:.2f}\\n"
-        f"You will receive: £{payout:.2f}\\n\\n"
-        "The £5.00 fee is deducted from this withdrawal. No upfront payment is required.",
+        f"Expected payout: £{amount:.2f}\\n\\n"
+        "Minimum withdrawal: £8.00. No upfront or withdrawal release fee is charged.",
         reply_markup=keyboard)
 
 
