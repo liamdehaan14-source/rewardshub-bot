@@ -48,6 +48,9 @@ def setup_database():
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             amount TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
+        columns = {row[1] for row in db.execute("PRAGMA table_info(withdrawals)").fetchall()}
+        if "fee" not in columns:
+            db.execute("ALTER TABLE withdrawals ADD COLUMN fee TEXT NOT NULL DEFAULT '0.00'")
     surveys.setup_surveys()
 
 
@@ -115,24 +118,42 @@ async def withdraw(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     register_user(user)
     if len(context.args) != 1:
-        await update.effective_message.reply_text("Usage: /withdraw 10.00"); return
-    try: amount = money(context.args[0])
+        await update.effective_message.reply_text("Usage: /withdraw AMOUNT\\n\\nThe £5.00 service fee is deducted from this amount.")
+        return
+    try:
+        amount = money(context.args[0])
     except (InvalidOperation, ValueError):
-        await update.effective_message.reply_text("Please enter a valid amount."); return
-    if not amount.is_finite() or amount <= 0:
-        await update.effective_message.reply_text("Withdrawal amount must be greater than zero."); return
+        await update.effective_message.reply_text("Please enter a valid amount.")
+        return
+    fee = Decimal("5.00")
+    if not amount.is_finite() or amount <= fee:
+        await update.effective_message.reply_text("The withdrawal amount must be more than £5.00 so there is a positive payout after the service fee.")
+        return
+    payout = amount - fee
     with connect_db() as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT balance FROM users WHERE user_id=?", (user.id,)).fetchone()
         if not row or amount > Decimal(row[0]):
-            await update.effective_message.reply_text("You do not have enough available rewards."); return
+            await update.effective_message.reply_text("You do not have enough available rewards.")
+            return
         db.execute("UPDATE users SET balance=? WHERE user_id=?", (str(Decimal(row[0])-amount), user.id))
-        cur = db.execute("INSERT INTO withdrawals(user_id,amount) VALUES(?,?)", (user.id,str(amount)))
+        cur = db.execute("INSERT INTO withdrawals(user_id,amount,fee) VALUES(?,?,?)", (user.id, str(amount), str(fee)))
         request_id = cur.lastrowid
-    await update.effective_message.reply_text(f"Withdrawal request #{request_id} for £{amount:.2f} submitted for review. No upfront fee has been charged.")
+    await update.effective_message.reply_text(
+        f"Withdrawal request #{request_id} submitted for review.\\n\\n"
+        f"Amount deducted from your balance: £{amount:.2f}\\n"
+        f"Service fee: £{fee:.2f}\\n"
+        f"Expected payout: £{payout:.2f}\\n\\n"
+        "The fee is deducted from the withdrawal; you do not need to pay anything upfront.")
     for admin_id in ADMIN_IDS:
-        try: await context.bot.send_message(admin_id, f"New withdrawal request #{request_id}\nUser: {user.id}\nAmount: £{amount:.2f}\nReview with /pending")
-        except Exception: logger.exception("Admin notification failed")
+        try:
+            await context.bot.send_message(
+                admin_id,
+                f"New withdrawal request #{request_id}\\nUser: {user.id}\\n"
+                f"Gross amount: £{amount:.2f}\\nService fee: £{fee:.2f}\\n"
+                f"Net payout: £{payout:.2f}\\nReview with /pending")
+        except Exception:
+            logger.exception("Admin notification failed")
 
 
 def is_admin(user_id): return user_id in ADMIN_IDS
@@ -179,13 +200,14 @@ async def approve(update: Update, context: ContextTypes.DEFAULT_TYPE):
     rid=int(context.args[0])
     with connect_db() as db:
         db.execute("BEGIN IMMEDIATE")
-        row=db.execute("SELECT user_id FROM withdrawals WHERE id=? AND status='pending'",(rid,)).fetchone()
+        row=db.execute("SELECT user_id,amount,fee FROM withdrawals WHERE id=? AND status='pending'",(rid,)).fetchone()
         if not row:
             await update.effective_message.reply_text("Pending request not found."); return
-        uid=row[0]
+        uid, gross, fee = row
+        net = Decimal(gross) - Decimal(fee)
         db.execute("UPDATE withdrawals SET status='approved' WHERE id=?",(rid,))
-    await update.effective_message.reply_text(f"Withdrawal #{rid} approved for processing. Arrange payment separately.")
-    try: await context.bot.send_message(uid,f"Your withdrawal request #{rid} has been approved for processing.")
+    await update.effective_message.reply_text(f"Withdrawal #{rid} approved. Net payout to arrange: £{net:.2f} (gross £{Decimal(gross):.2f} less £{Decimal(fee):.2f} service fee).")
+    try: await context.bot.send_message(uid,f"Your withdrawal request #{rid} has been approved for processing.\\nGross amount: £{Decimal(gross):.2f}\\nService fee deducted: £{Decimal(fee):.2f}\\nNet payout: £{net:.2f}")
     except Exception: pass
 
 
