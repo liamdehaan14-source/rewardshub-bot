@@ -10,7 +10,7 @@ from telegram.ext import ContextTypes
 
 DB_FILE = os.getenv("DB_FILE", "rewards.db")
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
-REWARD_PENCE = 500
+REWARD_PENCE = 200
 
 # Questions concern ordinary consumer preferences only. Never request sensitive data.
 QUESTION_BANK = [
@@ -29,6 +29,7 @@ QUESTION_BANK = [
     ("How often do you compare prices before buying?", ["Always", "Usually", "Sometimes", "Rarely"]),
     ("Which drinks do you buy most often?", ["Water", "Tea or coffee", "Soft drinks", "Juice"]),
     ("What would make an online shop easier to use?", ["Faster checkout", "Clearer product details", "More payment options", "Better delivery tracking"]),
+    ("What would make a local survey more useful?", ["Shorter questions", "More relevant topics", "Clearer instructions", "More answer choices"]),
 ]
 
 def db():
@@ -54,13 +55,14 @@ def todays_tasks():
     today = date.today().isoformat()
     with db() as con:
         count = con.execute("SELECT COUNT(*) FROM survey_tasks WHERE task_date=?", (today,)).fetchone()[0]
-        if count == 0:
+        if count < 4:
             rng = random.Random(today + "-RewardsHub")
-            picks = rng.sample(QUESTION_BANK, 12)
+            picks = rng.sample(QUESTION_BANK, 16)
             topics = [
                 ("Everyday shopping habits", picks[0:4]),
                 ("Food and leisure preferences", picks[4:8]),
                 ("Everyday products and services", picks[8:12]),
+                ("Technology and everyday choices", picks[12:16]),
             ]
             for title, questions in topics:
                 con.execute("INSERT OR IGNORE INTO survey_tasks(task_date,title,questions_json) VALUES(?,?,?)",
@@ -70,14 +72,14 @@ def todays_tasks():
 async def show_surveys(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     tasks = todays_tasks()
-    lines = ["📋 DAILY LIFE SURVEYS", "", "Each approved completed survey earns £5.00.", ""]
+    lines = ["📋 DAILY LIFE SURVEYS", "", "Each approved completed survey earns £2.00.", ""]
     rows = []
     with db() as con:
         for task_id, title in tasks:
             done = con.execute("SELECT status FROM survey_submissions WHERE user_id=? AND task_id=?", (user_id, task_id)).fetchone()
             progress = con.execute("SELECT status FROM survey_progress WHERE user_id=? AND task_id=?", (user_id, task_id)).fetchone()
             status = "Submitted for review" if done else ("In progress" if progress else "Not started")
-            lines.append(f"• {title} — £5.00 ({status})")
+            lines.append(f"• {title} — £2.00 ({status})")
             if not done:
                 rows.append([InlineKeyboardButton(f"Start: {title}", callback_data=f"survey:start:{task_id}")])
     if not rows:
@@ -132,7 +134,7 @@ async def survey_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             (json.dumps(answers),next_q,user_id,task_id))
                 submission = None
         if submission:
-            await q.message.reply_text(f"✅ Survey submitted for review!\nSubmission #{submission}\nReward: £5.00 after approval.")
+            await q.message.reply_text(f"✅ Survey submitted for review!\nSubmission #{submission}\nReward: £2.00 after approval.")
             for admin_id in ADMIN_IDS:
                 try:
                     await context.bot.send_message(admin_id, f"New survey submission #{submission}\nUser: {user_id}\nSurvey: {task[0]}\nReview with /surveypending")
@@ -182,11 +184,11 @@ async def approvesurvey(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user=con.execute("SELECT balance FROM users WHERE user_id=?",(uid,)).fetchone()
         if not user:
             await update.effective_message.reply_text("User account not found."); return
-        new_balance=Decimal(user[0])+Decimal("5.00")
+        new_balance=Decimal(user[0])+Decimal("2.00")
         con.execute("UPDATE users SET balance=? WHERE user_id=?",(str(new_balance),uid))
         con.execute("UPDATE survey_submissions SET status='approved' WHERE id=?",(sid,))
-    await update.effective_message.reply_text(f"Submission #{sid} approved; £5.00 credited to user {uid}.")
-    try: await context.bot.send_message(uid,"🎉 Your survey was approved. £5.00 has been added to your RewardsHub balance.")
+    await update.effective_message.reply_text(f"Submission #{sid} approved; £2.00 credited to user {uid}.")
+    try: await context.bot.send_message(uid,"🎉 Your survey was approved. £2.00 has been added to your RewardsHub balance.")
     except Exception: pass
 
 async def rejectsurvey(update: Update, context: ContextTypes.DEFAULT_TYPE):
